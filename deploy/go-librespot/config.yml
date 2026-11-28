@@ -27,6 +27,19 @@ zeroconf_enabled: true  # always discoverable in Spotify "Connect"
 # the device visible in the Spotify app.
 zeroconf_backend: avahi
 
+# Keep the last Zeroconf login. Without it, go-librespot logs out of Spotify
+# completely whenever playback is transferred to another device; from then on
+# the device can only be found via mDNS on the local network, and any mDNS or
+# multicast hiccup makes it vanish from every Spotify app at once. With it,
+# go-librespot logs straight back in (also at startup) and stays in the
+# account's device list. Other accounts can still take over via Zeroconf.
+# Trade-off: a reusable Spotify credential is stored in
+# ~/.config/go-librespot/state.json (mode 0600).
+credentials:
+  type: zeroconf
+  zeroconf:
+    persist_credentials: true
+
 server:                 # local control/event API for the bridge (-> shim :81)
   enabled: true
   address: localhost

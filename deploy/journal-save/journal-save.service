@@ -1,0 +1,24 @@
+[Unit]
+Description=BeoSuiteLite journal save (copy the in-memory journal to the SD card at shutdown)
+# Does nothing at boot; the work happens in ExecStop on a clean shutdown/reboot.
+#
+# Units are stopped in the reverse order they were started. Starting before
+# sysinit.target means being stopped after all regular services (they start
+# after sysinit.target), so their shutdown messages are saved as well. After=
+# local-fs/journald: stopped while the file systems and journald are still up.
+DefaultDependencies=no
+After=local-fs.target systemd-journald.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/log
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/opt/beocreate/journal-save/journal-save.sh
+EnvironmentFile=-/etc/default/journal-save
+TimeoutStopSec=60
+
+[Install]
+WantedBy=sysinit.target

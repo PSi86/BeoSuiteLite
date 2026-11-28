@@ -66,9 +66,9 @@ its npm dependencies with `npm ci` from the lockfile in `deploy/beocreate/`
 (Express 4 pinned), applies the deltas from `deploy/` (guard preload, patched
 `sound`/`toslink`, the custom `spotify` source, `/etc/beocreate` configs — existing
 `sound.json`/`toslink.json` are kept on a re‑run), installs **go‑librespot**
-`v0.10.2` (SHA‑256 verified; a re‑run upgrades it when the pinned version changes)
-+ config + service, the **audiocontrol2 shim** and the DSP watchdog; all services
-are `enable`d.
+`v0.10.7` (SHA‑256 verified; a re‑run upgrades it when the pinned version changes)
++ config + service, the **audiocontrol2 shim**, the DSP watchdog and the journal
+save at shutdown; all services are `enable`d.
 
 **Other DSP boards:** replace `dsp/*.xml`, adjust `cardType`/`cardFeatures` in
 `deploy/etc-beocreate/system.json`, and the ALSA device name in
@@ -105,7 +105,7 @@ The DSP program (`beocreate-universal-11.xml`) resides **in the board's EEPROM**
 1. **DSP programming deadlock (the "difficult DSP connection"):** With J1 (self‑boot) set **and an empty EEPROM**, the DSP cannot be programmed — program/data RAM is dead (all reads 0, "SPI returned only zeros"), only the control registers (0xF000+) are reachable. The old v9/moOde setup had erased the EEPROM → deadlock. **Solution (documented by HiFiBerry):** shut down the Pi, remove power, **pull J1**, boot, `dsptoolkit install-profile ~/beocreate-universal-11.xml` → loads the program into RAM (0xC000/DM0) **and** writes the EEPROM. Then **set J1 again + power‑cycle** → DSP self‑boots permanently. Success = checksum signature `97C9C5…`, program length 1142 words.
 2. **`sigmatcpserver` flags:** The package default `--localhost --disable-tcp` turns off the 8086 server (which Beocreate 2 needs). Override → `--alsa --enable-rest` (creates `DSPVolume`). Without `--localhost` both SigmaTCP `:8086` and the **unauthenticated** REST API `:13141` bind to `0.0.0.0` — anyone on the LAN could write DSP registers (volume above 0 dB) or load another program. `--localhost`/`--bind-address` can't be used: Beocreate connects to `127.0.1.1`, `dsptoolkit` to `127.0.0.1`, and one bind address serves only one of them. The override therefore restricts the unit with systemd `IPAddressAllow=localhost` / `IPAddressDeny=any` (whole loopback range allowed, LAN dropped). The package's `--store --restore` are **deliberately not used**: `--restore` would re-apply the volume register at boot and bypass the safe stored start volume.
 3. **`--alsa` bug (1.3.11):** `create_mixer` internally calls `Mixer(name)` without a card specification → fails if the control does not yet exist → the service aborts. **Once `DSPVolume` exists** (`amixer` + `alsactl store`), `--alsa` finds it and runs. The initial value is deliberately stored low (30 % ≈ −42 dB).
-4. **Beocreate 2 crashes with Express 5** (`path-to-regexp 8`, `beo-server.js:366`) → **pin Express to `^4.18`** (installs 4.22.2 / path‑to‑regexp 0.1.13).
+4. **Beocreate 2 crashes with Express 5** (`path-to-regexp 8`, `beo-server.js:366`) → **pin Express to `^4.18`** (installs 4.22.3 / path‑to‑regexp 0.1.13).
 5. **`beocreate_essentials`** sits at the top level of the repo (not in `Beocreate2/`) → must be moved to `/opt/beocreate/beocreate_essentials`.
 6. **audiocontrol2 coupling:** `sound`/`sources` call `http://127.0.1.1:81/api/…` (audiocontrol2). If the service is missing, unhandled fetch rejections crash the server → **guard preload** (`beo-guard.js`, `node --require`) catches them. In addition, an extension **allowlist** (`enabledExtensions`) is used to exclude HiFiBerryOS/streaming extensions (network, mpd, spotify, …).
 7. **Volume control dead:** `getVolumeViaAudioControl` has **no `.catch()`** → when audiocontrol2 is missing, the callback is never called → `determineVolumeControl` never runs → `volumeControl=0`. **Fix:** small patch (`.catch → callback(null)`, see `deploy/patches/`) + `sound.json` `"mixer":"DSPVolume"`. Afterwards the control works (drives reg 106).
@@ -115,6 +115,7 @@ The DSP program (`beocreate-universal-11.xml`) resides **in the board's EEPROM**
 11. **toslink robustness:** `dsp-programs.getSigmaTCPSettings()` returns `undefined` when `/etc/sigmatcp.conf` is missing; the toslink startup then read `.server` on it → uncaughtException. A one‑line null check (`deploy/patches/toslink-sigmatcp-nullcheck.patch`) makes the startup listener run deterministic.
 12. **Spotify integration (go‑librespot):** `go-librespot` (arm64, `zeroconf_backend: avahi` → avoids a 5353 conflict) runs as a service and plays via `plughw:sndrpihifiberry` → I2S → DSP → amp (so it gets the EQ). The **shim listens** to go‑librespot's event stream (WebSocket `:3678/events`); on every (re)connect and on each state/track event it reads one consistent snapshot (`GET :3678/status`) and, when something changed, **pushes** state+metadata in audiocontrol2 format to Beocreate (`POST :80/sources/metadata` → `processAudioControlMetadata`; this push path exists in beo‑server via the route `/:extension/:header`). **Transport** from the UI runs in the reverse direction: `POST :81/api/player/<cmd>` → shim → `go-librespot :3678/player/<cmd>` (play→resume …). The **source tile + the icon** come from `beo-extensions/spotify/menu.html` (`<div class="menu-screen source" data-icon="spotify.svg">`) — a minimal, decoupled extension (instead of the HiFiBerryOS variant with `arm7`/login). An **on/off switch** starts/stops the `go-librespot` service (`systemctl enable/disable --now`).
 13. **Automatic source priority (without an extra script):** Because the Spotify source is `usesHifiberryControl:true`, Beocreate's **native `stopOthers` logic** automatically pauses Spotify as soon as TOSLINK becomes active (`audioControl("pause")` → shim → go‑librespot). Conversely, the edge‑based toslink detection received a **re‑assert** (`deploy/patches/toslink-source-reassert.patch`): if the optical signal is still present and **no** source is active (Spotify paused), Optical is re‑activated — otherwise Now‑Playing would stay empty, since without a signal edge nothing triggers. **Polling note:** one cyclic read remains — toslink reads DSP reg 93 every 2 s (neither the DSP nor sigmatcpserver offers a push; unavoidable). Spotify is event‑driven: go‑librespot sends no snapshot on connect, so the shim reads `/status` once per (re)connect and reconnects with a 1–10 s backoff when go‑librespot restarts or is switched off. No periodic re‑push to Beocreate is needed — after registering its sources, Beocreate pulls `/api/player/status` + `/api/track/metadata` from the shim itself.
+14. **Spotify discovery must not depend on mDNS alone:** in pure Zeroconf mode go‑librespot logs out of Spotify completely as soon as playback is transferred to another device (log: `playback was transferred to <unknown>`; afterwards `GET :3678/status` answers `204` and Zeroconf `getInfo` reports an empty `activeUser`). From then on the device is no longer in the account's device list, and the Spotify apps can only find it via mDNS on the local network — a multicast or mDNS problem then hides it from every phone and laptop at once. `credentials.zeroconf.persist_credentials: true` stores the last Zeroconf login: go‑librespot logs straight back in after such a logout and at startup, so the device stays registered with Spotify; other accounts can still take over via Zeroconf. The price is a reusable Spotify credential in `~pi/.config/go-librespot/state.json` (mode 0600).
 
 ## Deployment artifacts (`deploy/`)
 
@@ -125,8 +126,9 @@ The DSP program (`beocreate-universal-11.xml`) resides **in the board's EEPROM**
 | `audiocontrol-shim/shim.js` | `/opt/beocreate/audiocontrol-shim/` | audiocontrol2 replacement on `:81` + go‑librespot integration (events/push/transport) |
 | `audiocontrol-shim/audiocontrol-shim.service` | `/etc/systemd/system/` | systemd unit for the shim (`enable`d): unprivileged `DynamicUser` + group `audio` (for `amixer`), only `CAP_NET_BIND_SERVICE` for port 81, sandboxed (`systemd-analyze security`: 1.5), loopback only |
 | `dsp-watchdog/dsp-watchdog.sh` + `.service` | `/opt/beocreate/dsp-watchdog/` + `/etc/systemd/system/` | runtime self‑healing watchdog (heal → reboot → degraded) |
-| `go-librespot/config.yml` | `~pi/.config/go-librespot/` | Spotify Connect config (avahi, plughw, API :3678, safe volume) |
-| `go-librespot/go-librespot.service` | `/etc/systemd/system/` | Service (user `pi`, `enable`d); binary `v0.10.2` arm64 to `/opt/go-librespot/` (version in `VERSION`) |
+| `journal-save/journal-save.sh` + `.service` | `/opt/beocreate/journal-save/` + `/etc/systemd/system/` | copies the in‑memory journal to `/var/log/journal-saved/` on every clean shutdown/reboot, max 64 MB in total |
+| `go-librespot/config.yml` | `~pi/.config/go-librespot/` | Spotify Connect config (avahi, plughw, API :3678, safe volume, persisted Zeroconf login) |
+| `go-librespot/go-librespot.service` | `/etc/systemd/system/` | Service (user `pi`, `enable`d); binary `v0.10.7` arm64 to `/opt/go-librespot/` (version in `VERSION`) |
 | `beocreate/package.json` + `package-lock.json` | `/opt/beocreate/` | npm dependencies of Beocreate 2 + enabled extensions (upstream has none at this level); installed with `npm ci` |
 | `beo-extensions/spotify/` | `/opt/beocreate/beo-extensions/spotify/` | minimal Spotify source extension (tile/icon/on‑off switch); replaces the original (backup: `~pi/beo-extension-spotify-orig`) |
 | `beo-extensions/toslink/index.js` | `/opt/beocreate/beo-extensions/toslink/` | **vendored** (upstream + null check + source re‑assert) |
@@ -175,6 +177,19 @@ recovers from faults automatically, logging every step (`journalctl -u dsp-watch
 
 Verified on device: stopping `sigmatcpserver` → watchdog logs `UNHEALTHY → HEAL → RECOVERED`
 and both services come back.
+
+`install.sh flash-dsp` stops the watchdog while the EEPROM is written (about 70 s) and
+starts it again afterwards: its checksum probe stops and restarts the DSP core, and on a
+board without a valid program it would restart `sigmatcpserver` or reboot the Pi in the
+middle of the write.
+
+**Logs across reboots:** Raspberry Pi OS keeps the journal in RAM only, so a reboot
+loses it. `journal-save.service` copies it to `/var/log/journal-saved/<time>_<boot-id>/`
+on every clean shutdown or reboot (including a watchdog reboot) and deletes the oldest
+saved files beyond **64 MB in total** (`JOURNAL_SAVE_MAX_KB` in `/etc/default/journal-save`).
+Nothing is written while the system runs; a power cut or crash still loses that boot's
+logs. Read them with `sudo journalctl --file '/var/log/journal-saved/*/*.journal'`
+(add `-u go-librespot` etc. to filter).
 
 ## ⚠️ Volume safety
 
