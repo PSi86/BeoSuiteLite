@@ -26,11 +26,11 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
-GLR_VERSION="v0.10.2"
-GLR_SHA256="800b174f066624edf37caec8266fd08e914e6fd837b2c92a4042aa21c0bafa4d"  # go-librespot_linux_arm64.tar.gz
+GLR_VERSION="v0.10.7"
+GLR_SHA256="1959a87033c5d8ff012e6f8acd1ca1994234104455d9796b688c8d2193e7f28b"  # go-librespot_linux_arm64.tar.gz
 # Upstream Beocreate 2 is frozen (last commit 2021-03-16); pin it for reproducible installs.
 BEOCREATE_COMMIT="1afe3d701cc1947b8225f45c03f674ff4aed1814"
-HBDSP_VERSION="1.5.5"   # hifiberry-dsp version verified with this setup
+HBDSP_VERSION="1.5.9"   # hifiberry-dsp version verified with this setup
 DSP_PROFILE="beocreate-universal-11.xml"
 SAFE_VOLUME_PCT="40"
 DSP_CHECKSUM_EXPECTED="97C9C5A88582888D111259BF70D6D79E"
@@ -206,9 +206,9 @@ phase_go_librespot() {
 	systemctl enable go-librespot.service
 }
 
-# --- phase 4: audiocontrol2 shim + DSP watchdog ----------------------------
+# --- phase 4: audiocontrol2 shim + DSP watchdog + journal save -------------
 phase_shim() {
-	log "Phase 4/5 — audiocontrol2 shim (:81) + DSP watchdog"
+	log "Phase 4/5 — audiocontrol2 shim (:81), DSP watchdog, journal save"
 	install -d /opt/beocreate/audiocontrol-shim
 	install -m0644 "$REPO/deploy/audiocontrol-shim/shim.js" /opt/beocreate/audiocontrol-shim/shim.js
 	install -m0644 "$REPO/deploy/audiocontrol-shim/audiocontrol-shim.service" \
@@ -219,8 +219,17 @@ phase_shim() {
 	install -m0755 "$REPO/deploy/dsp-watchdog/dsp-watchdog.sh" /opt/beocreate/dsp-watchdog/dsp-watchdog.sh
 	install -m0644 "$REPO/deploy/dsp-watchdog/dsp-watchdog.service" /etc/systemd/system/dsp-watchdog.service
 
+	# Raspberry Pi OS keeps the journal in RAM only. Save it to the SD card on a
+	# clean shutdown/reboot (capped at 64 MB in total); a power cut still loses it.
+	info "Journal save at shutdown (/var/log/journal-saved, max 64 MB)"
+	install -d /opt/beocreate/journal-save
+	install -m0755 "$REPO/deploy/journal-save/journal-save.sh" /opt/beocreate/journal-save/journal-save.sh
+	install -m0644 "$REPO/deploy/journal-save/journal-save.service" /etc/systemd/system/journal-save.service
+
 	systemctl daemon-reload
-	systemctl enable audiocontrol-shim.service dsp-watchdog.service
+	systemctl enable audiocontrol-shim.service dsp-watchdog.service journal-save.service
+	# journal-save only acts when it is stopped, so it must be running for the next shutdown.
+	systemctl start journal-save.service
 }
 
 # --- sub-command: report the DSP state (handles the empty-EEPROM deadlock) --
@@ -266,6 +275,18 @@ cmd_flash_dsp() {
 
 	warn "Flashing the DSP EEPROM. The self-boot jumper J1 MUST be REMOVED right now,"
 	warn "otherwise a fresh board deadlocks (empty EEPROM + J1 = DSP core never starts)."
+
+	# The DSP watchdog must stay off the DSP while the EEPROM is written (about
+	# 70 s): its checksum probe stops and restarts the DSP core, and on a board
+	# without a valid program it restarts sigmatcpserver or even reboots the Pi.
+	# Either can leave the EEPROM half written. Pause it for the flash; the EXIT
+	# trap brings it back on every way out (success, die, Ctrl-C).
+	if systemctl is-active --quiet dsp-watchdog.service; then
+		info "Pausing dsp-watchdog for the duration of the flash"
+		systemctl stop dsp-watchdog.service
+		trap 'systemctl start dsp-watchdog.service >/dev/null 2>&1 || true' EXIT
+	fi
+
 	info "Profile: /root/$DSP_PROFILE"
 	dsptoolkit install-profile "/root/$DSP_PROFILE" || true
 	sleep 2
@@ -307,7 +328,9 @@ $(printf '\033[1;32m')Base software install complete.$(printf '\033[0m')
 
 Services enabled: sigmatcpserver, beocreate2, audiocontrol-shim, go-librespot,
 dsp-watchdog (runtime self-healing for the DSP: restarts services, and as a
-last resort reboots the Pi — rate-limited; watch it with 'journalctl -u dsp-watchdog').
+last resort reboots the Pi — rate-limited; watch it with 'journalctl -u dsp-watchdog'),
+journal-save (copies the in-memory journal to /var/log/journal-saved on every
+clean shutdown/reboot, max 64 MB; a power cut still loses that boot's logs).
 
 MANUAL NEXT STEPS (hardware — cannot be automated):
 
